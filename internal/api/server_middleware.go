@@ -2,6 +2,8 @@ package api
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -335,7 +337,14 @@ func (s *Server) maxRequestBodyBytesMiddleware() gin.HandlerFunc {
 	}
 }
 
+const (
+	homeReconnectTimeout = 30 * time.Second
+	homeReconnectSlots   = 16
+	homeReconnectMaxBody = 8 << 20
+)
+
 func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
+	waiting := make(chan struct{}, homeReconnectSlots)
 	return func(c *gin.Context) {
 		cfg := s.getConfig()
 		if s == nil || cfg == nil || !cfg.Home.Enabled {
@@ -349,14 +358,80 @@ func (s *Server) homeHeartbeatMiddleware() gin.HandlerFunc {
 				return
 			}
 		}
-		client := home.Current()
-		if client == nil || !client.HeartbeatOK() {
+		if !home.Current().HeartbeatOK() && !waitForHomeReconnect(c, waiting) {
 			closeUnconsumedRequestOnAbort(c)
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 			return
 		}
 		c.Next()
 	}
+}
+
+func waitForHomeReconnect(c *gin.Context, waiting chan struct{}) bool {
+	published, stopped := home.ReconnectSignals()
+	if home.Current().HeartbeatOK() {
+		return true
+	}
+	if published == nil || c.Request == nil {
+		return false
+	}
+	select {
+	case <-stopped:
+		return false
+	default:
+	}
+	select {
+	case waiting <- struct{}{}:
+		defer func() { <-waiting }()
+	default:
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), homeReconnectTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if ctx.Err() != nil || !bufferHomeReconnectBody(c, deadline) {
+		return false
+	}
+	for ctx.Err() == nil {
+		if home.Current().HeartbeatOK() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stopped:
+			return false
+		case <-published:
+			published, _ = home.ReconnectSignals()
+		}
+	}
+	return false
+}
+
+func bufferHomeReconnectBody(c *gin.Context, deadline time.Time) bool {
+	r := c.Request
+	if r.ProtoMajor != 1 || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		return true
+	}
+	// HTTP/1 cannot observe a peer disconnect while the request body is unread.
+	// shortcut: oversized bodies fail fast during a reconnect; revisit if this affects normal prompts.
+	if r.ContentLength > homeReconnectMaxBody {
+		return false
+	}
+	controller := http.NewResponseController(c.Writer)
+	if errDeadline := controller.SetReadDeadline(deadline); errDeadline != nil {
+		return false
+	}
+	body, errRead := io.ReadAll(io.LimitReader(r.Body, homeReconnectMaxBody+1))
+	if errRead != nil || len(body) > homeReconnectMaxBody {
+		return false
+	}
+	if errDeadline := controller.SetReadDeadline(time.Time{}); errDeadline != nil {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
 }
 
 func (s *Server) exampleAPIKeySafeModeRequired(cfg *config.Config) bool {
